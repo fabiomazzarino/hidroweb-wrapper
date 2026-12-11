@@ -1,0 +1,48 @@
+# Bytecode e caches do Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Ambientes virtuais
+.venv/
+venv/
+env/
+ENV/
+
+# Empacotamento e distribuição (PyPI / build / wheel)
+build/
+dist/
+*.egg-info/
+*.egg
+.eggs/
+wheels/
+
+# Credenciais e caches locais do HidroWebWrapper
+.env
+.env.*
+!.env.example
+.oauthcache.json
+*.oauthcache.json
+.cache/
+*.cache.json
+
+# Testes e cobertura
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+# Type checkers e linters
+.mypy_cache/
+.pyright/
+.ruff_cache/
+
+# IDEs e Sistema Operacional
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
