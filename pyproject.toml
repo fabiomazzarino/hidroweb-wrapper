@@ -48,6 +48,11 @@ dev = [
     "build>=1.0.0",
     "twine>=5.0.0",
 ]
+docs = [
+    "sphinx>=7.0.0",
+    "sphinx-rtd-theme>=2.0.0",
+    "myst-parser>=3.0.0",
+]
 
 [project.urls]
 Homepage = "https://github.com/fabiomazzarino/hidroweb-wrapper"

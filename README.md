@@ -2,6 +2,7 @@
 
 ![Version](https://img.shields.io/badge/version-0.1.1-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)
+[![Documentation Status](https://readthedocs.org/projects/hidroweb-wrapper/badge/?version=latest)](https://hidroweb-wrapper.readthedocs.io/en/latest/?badge=latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 A lightweight, synchronous Python wrapper for the **ANA HidroWeb REST API** (`https://www.ana.gov.br/hidrowebservice`).

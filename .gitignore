@@ -21,6 +21,9 @@ dist/
 .eggs/
 wheels/
 
+# Sphinx documentation build output
+docs/_build/
+
 # Credenciais e caches locais do HidroWebWrapper
 .env
 .env.*
