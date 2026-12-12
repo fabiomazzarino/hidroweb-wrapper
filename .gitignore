@@ -9,6 +9,9 @@ __pycache__/
 venv/
 env/
 ENV/
+Lib/
+Scripts/
+pyvenv.cfg
 
 # Empacotamento e distribuição (PyPI / build / wheel)
 build/

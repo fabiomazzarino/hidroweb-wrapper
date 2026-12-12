@@ -1,10 +1,10 @@
 # hidroweb-wrapper
 
-[![PyPI version](https://img.shields.io/pypi/v/hidroweb-wrapper.svg)](https://pypi.org/project/hidroweb-wrapper/)
-[![Python Versions](https://img.shields.io/pypi/pyversions/hidroweb-wrapper.svg)](https://pypi.org/project/hidroweb-wrapper/)
+![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)
+![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-A lightweight, synchronous Python wrapper for the **ANA HidroWeb REST API** (`[https://www.ana.gov.br/hidrowebservice](https://www.ana.gov.br/hidrowebservice)`).
+A lightweight, synchronous Python wrapper for the **ANA HidroWeb REST API** (`https://www.ana.gov.br/hidrowebservice`).
 
 ---
 
@@ -31,7 +31,10 @@ It centralizes historical and near-real-time hydrological and hydrometeorologica
 
 ---
 
-## Installation
+## Requirements & Installation
+
+* **Python:** `>= 3.10` (tested on Python 3.10, 3.11, 3.12, and 3.13)
+* **Dependencies:** `requests >= 2.28.0`
 
 ### From PyPI
 
@@ -42,7 +45,7 @@ pip install hidroweb-wrapper
 ### From Source (Development)
 
 ```bash
-git clone https://github.com/fabiomazzarino/hidroweb-wrapper.git
+git clone [https://github.com/fabiomazzarino/hidroweb-wrapper.git](https://github.com/fabiomazzarino/hidroweb-wrapper.git)
 cd hidroweb-wrapper
 pip install -e .
 ```

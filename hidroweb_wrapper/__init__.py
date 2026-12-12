@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Fábio Augusto Mazzarino
 # SPDX-License-Identifier: MIT
-"""Synchronous wrapper for ANA HidroWeb services"""
+"""Python wrapper for the ANA HidroWeb REST API."""
 
-from HidroWebWrapper import HidroWebWrapper
+from .HidroWebConsts import HidroWebConsts
+from .HidroWebWrapper import HidroWebWrapper
 
 __version__ = "0.1.0"
-__all__ = ["HidroWebWrapper", "__version__"]
+__all__ = ["HidroWebWrapper", "HidroWebConsts", "__version__"]
