@@ -5,5 +5,5 @@
 from .HidroWebConsts import HidroWebConsts
 from .HidroWebWrapper import HidroWebWrapper
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 __all__ = ["HidroWebWrapper", "HidroWebConsts", "__version__"]

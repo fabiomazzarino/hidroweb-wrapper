@@ -6,16 +6,224 @@ This module provides the :class:`HidroWebWrapper` class to handle OAuth
 authentication, local token caching, and data retrieval across all 21
 endpoints of the Brazilian National Water and Sanitation Agency (ANA)
 HidroWeb REST API.
+
+Compatible with both CPython (3.10+) and MicroPython (e.g., ESP-32).
+On MicroPython, ensure the RTC is synchronized via NTP (e.g., ``ntptime.settime()``)
+so OAuth token expiration checks use accurate UTC time.
 """
 
-from datetime import datetime, timedelta, timezone
-import json
-import os
-from pathlib import Path
-import re
-import requests
+import gc
+import sys
+import time
+
+_IS_MICROPYTHON = (
+    hasattr(sys, 'implementation')
+    and sys.implementation.name == 'micropython'
+)
+
+if _IS_MICROPYTHON:
+    try:
+        import json
+    except ImportError:
+        import ujson as json  # type: ignore[import-not-found]
+    try:
+        import requests
+    except ImportError:
+        import urequests as requests  # type: ignore[import-not-found]
+else:
+    import json
+    import requests
 
 from .HidroWebConsts import HidroWebConsts as hwc
+
+_MONTHS = {
+    'Jan': 1,
+    'Feb': 2,
+    'Mar': 3,
+    'Apr': 4,
+    'May': 5,
+    'Jun': 6,
+    'Jul': 7,
+    'Aug': 8,
+    'Sep': 9,
+    'Oct': 10,
+    'Nov': 11,
+    'Dec': 12,
+}
+
+
+_MAX_SERIES_DAYS = 366
+
+_DAYS_IN_MONTH = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+
+
+def _is_ascii_digits(text):
+    """Returns True if ``text`` is non-empty and contains only ASCII digits."""
+    if not text:
+        return False
+    for ch in text:
+        if ch < '0' or ch > '9':
+            return False
+    return True
+
+
+def _days_in_month(year, month):
+    """Returns the number of days in the given Gregorian year and month."""
+    if month == 2 and (
+        (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+    ):
+        return 29
+    return _DAYS_IN_MONTH[month - 1]
+
+
+def _days_from_civil(year, month, day):
+    """Returns days since 1970-01-01 using Howard Hinnant's algorithm."""
+    if month <= 2:
+        year -= 1
+    era = year // 400
+    yoe = year - era * 400
+    mp = month - 3 if month > 2 else month + 9
+    doy = (153 * mp + 2) // 5 + day - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+
+def _parse_iso_date(date_str):
+    """Validates a ``'yyyy-MM-dd'`` string and returns days since 1970-01-01."""
+    if (
+        not isinstance(date_str, str)
+        or len(date_str) != 10
+        or date_str[4] != '-'
+        or date_str[7] != '-'
+    ):
+        raise ValueError(f'Invalid date format (expected yyyy-MM-dd): {date_str}')
+
+    y_str = date_str[0:4]
+    m_str = date_str[5:7]
+    d_str = date_str[8:10]
+    if not (_is_ascii_digits(y_str) and _is_ascii_digits(m_str) and _is_ascii_digits(d_str)):
+        raise ValueError(f'Invalid date format (expected yyyy-MM-dd): {date_str}')
+
+    year = int(y_str)
+    month = int(m_str)
+    day = int(d_str)
+    if month < 1 or month > 12:
+        raise ValueError(f'Invalid month in date: {date_str}')
+    max_day = _days_in_month(year, month)
+    if day < 1 or day > max_day:
+        raise ValueError(f'Invalid day in date: {date_str}')
+
+    return _days_from_civil(year, month, day)
+
+
+def _parse_iso_time(time_str):
+    """Validates a ``'HH:mm:ss'`` string and returns seconds since midnight."""
+    if (
+        not isinstance(time_str, str)
+        or len(time_str) != 8
+        or time_str[2] != ':'
+        or time_str[5] != ':'
+    ):
+        raise ValueError(f'Invalid time format (expected HH:mm:ss): {time_str}')
+
+    h_str = time_str[0:2]
+    m_str = time_str[3:5]
+    s_str = time_str[6:8]
+    if not (_is_ascii_digits(h_str) and _is_ascii_digits(m_str) and _is_ascii_digits(s_str)):
+        raise ValueError(f'Invalid time format (expected HH:mm:ss): {time_str}')
+
+    hour = int(h_str)
+    minute = int(m_str)
+    second = int(s_str)
+    if hour > 23 or minute > 59 or second > 59:
+        raise ValueError(f'Invalid time value: {time_str}')
+
+    return hour * 3600 + minute * 60 + second
+
+
+def _utc_tuple_to_seconds(year, month, day, hour, minute, second):
+    """Converts a UTC date/time tuple to seconds since 1970-01-01 UTC."""
+    return (
+        _days_from_civil(year, month, day) * 86400
+        + hour * 3600
+        + minute * 60
+        + second
+    )
+
+
+def _parse_ana_timestamp(timestamp):
+    """Parses an ANA OAuth timestamp string into UTC epoch seconds (1970 base).
+
+    Supports formats such as ``'Mon Dec 26 04:01:55 GMT+00:00 2026'``,
+    ``'Mon Dec 26 01:01:55 GMT-03:00 2026'``, ``'GMT+0000'``, and ``'UTC'``.
+
+    :param timestamp: Raw ``validade`` string returned by the OAuth endpoint.
+    :return: Seconds since ``1970-01-01T00:00:00Z`` as an ``int``.
+    """
+    parts = timestamp.strip().split()
+    if len(parts) != 6:
+        raise ValueError('Unexpected timestamp format: ' + str(timestamp))
+
+    month = _MONTHS.get(parts[1])
+    if month is None:
+        raise ValueError('Unknown month in timestamp: ' + parts[1])
+
+    day = int(parts[2])
+    time_parts = parts[3].split(':')
+    if len(time_parts) != 3:
+        raise ValueError('Invalid time in timestamp: ' + parts[3])
+    hour = int(time_parts[0])
+    minute = int(time_parts[1])
+    second = int(time_parts[2])
+
+    tz_str = parts[4]
+    tz_offset = 0
+    if tz_str.startswith('GMT') or tz_str.startswith('UTC'):
+        off = tz_str[3:]
+    elif tz_str == 'Z':
+        off = ''
+    else:
+        off = tz_str
+
+    if off:
+        sign = 1 if off[0] == '+' else (-1 if off[0] == '-' else 0)
+        if sign == 0:
+            raise ValueError('Invalid timezone offset: ' + tz_str)
+        digits = off[1:].replace(':', '')
+        if len(digits) != 4:
+            raise ValueError('Invalid timezone offset: ' + tz_str)
+        tz_offset = sign * (int(digits[:2]) * 3600 + int(digits[2:4]) * 60)
+
+    year = int(parts[5])
+    return _utc_tuple_to_seconds(year, month, day, hour, minute, second) - tz_offset
+
+
+def _urlquote(value):
+    """Percent-encodes a query key or value as UTF-8 bytes."""
+    data = str(value).encode('utf-8')
+    out = []
+    for b in data:
+        if (
+            (65 <= b <= 90)
+            or (97 <= b <= 122)
+            or (48 <= b <= 57)
+            or b in (45, 95, 46, 126)
+        ):
+            out.append(chr(b))
+        else:
+            out.append('%%%02X' % b)
+    return ''.join(out)
+
+
+def _build_url(url, params):
+    """Appends UTF-8 URL-encoded query parameters to ``url``."""
+    if not params:
+        return url
+    parts = []
+    for key, value in params.items():
+        parts.append(_urlquote(key) + '=' + _urlquote(value))
+    sep = '&' if '?' in url else '?'
+    return url + sep + '&'.join(parts)
 
 
 class HidroWebWrapper:
@@ -26,7 +234,7 @@ class HidroWebWrapper:
     conventional series, satellite series, and catalog services.
     """
 
-    def __init__(self, id: str, password: str, authcache: bool = False):
+    def __init__(self, id, password, authcache=False):
         """Initializes the HidroWebWrapper instance with user credentials.
 
         :param id: ANA HidroWeb user identifier (Identificador).
@@ -36,15 +244,15 @@ class HidroWebWrapper:
         """
         self.SetCredentials(id, password)
 
-        self.token: str | None = None
-        self.tokenauth: str | None = None
-        self.tokenexpiry: str | None = None
+        self.token = None
+        self.tokenauth = None
+        self.tokenexpiry = None
 
         self.authcache = authcache
         self._loadoauthcache()
 
-        self.lasthttpresponse: int | None = None
-        self.lasterror: str | None = None
+        self.lasthttpresponse = None
+        self.lasterror = None
 
     def _saveoauthcache(self):
         """Saves the current OAuth token, authentication token, and expiry to disk.
@@ -56,70 +264,186 @@ class HidroWebWrapper:
             return
 
         filename = '.oauthcache.json'
-        cache = Path(filename)
         payload = {
             'token': self.token,
             'tokenauth': self.tokenauth,
             'tokenexpiry': self.tokenexpiry,
         }
-        cache.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding='utf-8',
-        )
+        try:
+            if _IS_MICROPYTHON:
+                data = json.dumps(payload)
+                with open(filename, 'w') as cache:
+                    cache.write(data)
+            else:
+                data = json.dumps(payload, ensure_ascii=False, indent=2)
+                with open(filename, 'w', encoding='utf-8') as cache:
+                    cache.write(data)
+        except OSError as exc:
+            self.lasterror = f'Failed to save OAuth cache: {exc}'
 
-    def _loadoauthcache(self) -> tuple | None:
+    def _loadoauthcache(self):
         """Loads cached OAuth credentials from ``.oauthcache.json`` if enabled and present.
 
         :return: A 3-element tuple ``(token, tokenauth, tokenexpiry)`` if cache
-            loading succeeds, or ``None`` if disabled or the cache file does not
-            exist.
+            loading succeeds, or ``None`` if disabled, missing, or unreadable.
         """
         if not self.authcache:
             return None
 
         filename = '.oauthcache.json'
-        cache = Path(filename)
-
-        if not cache.exists():
+        try:
+            if _IS_MICROPYTHON:
+                with open(filename, 'r') as cache:
+                    payload = json.loads(cache.read())
+            else:
+                with open(filename, 'r', encoding='utf-8') as cache:
+                    payload = json.loads(cache.read())
+        except (OSError, ValueError):
             return None
 
-        payload = json.loads(cache.read_text(encoding='utf-8'))
         self.token = payload.get('token', None)
         self.tokenauth = payload.get('tokenauth', None)
         self.tokenexpiry = payload.get('tokenexpiry', None)
 
         return (self.token, self.tokenauth, self.tokenexpiry)
 
-    def _istokenexpired(self) -> bool:
+    def _istokenexpired(self):
         """Checks whether the current OAuth token is missing or near expiration.
 
         Applies a safety buffer defined by ``hwc.AUTH_TOKENMARGIN`` seconds before
-        the actual expiration timestamp.
+        the actual expiration timestamp. Uses pure-UTC integer arithmetic so
+        CPython (1970 epoch) and MicroPython/ESP-32 (2000 epoch) behave
+        identically regardless of local timezone.
 
-        :return: ``True`` if the token is missing or expired (a new token is
-            needed), ``False`` otherwise.
+        :return: ``True`` if the token is missing, invalid, or expired (a new
+            token is needed), ``False`` otherwise.
         """
         if self.token is None or self.tokenauth is None or self.tokenexpiry is None:
             return True
 
-        timestamp = re.sub(
-            r'GMT([+-]\d{2}):(\d{2})', r'\1\2', self.tokenexpiry
-        ).strip()
-        tsexpriry = datetime.strptime(timestamp, '%a %b %d %H:%M:%S %z %Y')
-        tsnow = datetime.now(timezone.utc)
+        try:
+            tsexpiry = _parse_ana_timestamp(self.tokenexpiry)
+        except ValueError:
+            return True
 
-        return tsnow >= (
-            tsexpriry - timedelta(seconds=hwc.AUTH_TOKENMARGIN)
+        now = time.gmtime()
+        tsnow = _utc_tuple_to_seconds(
+            now[0], now[1], now[2], now[3], now[4], now[5]
         )
 
-    def _gethidrowebitems(
-        self, url: str, headers: dict | None = None, params: dict | None = None
-    ) -> list | None:
+        return tsnow >= (tsexpiry - hwc.AUTH_TOKENMARGIN)
+
+    def _httpget(self, url, headers=None, params=None):
+        """Executes an HTTP GET request compatible with CPython and MicroPython.
+
+        On MicroPython, query parameters are manually URL-encoded because
+        ``urequests`` does not support ``params=``, falls back if ``timeout=``
+        is unsupported by older firmware, always closes the response socket,
+        and triggers ``gc.collect()`` after closing.
+
+        :param url: Target endpoint URL.
+        :param headers: Optional HTTP headers dictionary.
+        :param params: Optional query string parameters dictionary.
+        :return: Parsed JSON payload on HTTP 200, or ``None`` on error (with
+            ``lasthttpresponse`` and ``lasterror`` updated).
+        """
+        resp = None
+        try:
+            if _IS_MICROPYTHON:
+                full_url = _build_url(url, params)
+                try:
+                    resp = requests.get(
+                        full_url, headers=headers, timeout=hwc.HTTP_TIMEOUT
+                    )
+                except TypeError:
+                    resp = requests.get(full_url, headers=headers)
+            elif params is None:
+                resp = requests.get(
+                    url=url, headers=headers, timeout=hwc.HTTP_TIMEOUT
+                )
+            else:
+                resp = requests.get(
+                    url, headers=headers, params=params, timeout=hwc.HTTP_TIMEOUT
+                )
+
+            self.lasthttpresponse = resp.status_code
+            if resp.status_code != hwc.HTTP_OK:
+                self.lasterror = f'HTTP Error {resp.status_code}: {resp.text}'
+                return None
+
+            return resp.json()
+        except ValueError as exc:
+            self.lasterror = f'Invalid JSON response: {exc}'
+            return None
+        except OSError as exc:
+            self.lasthttpresponse = None
+            self.lasterror = f'Request error: {exc}'
+            return None
+        finally:
+            if resp is not None and hasattr(resp, 'close'):
+                resp.close()
+            if _IS_MICROPYTHON:
+                gc.collect()
+
+    def _set_validation_error(self, message):
+        """Records a client-side validation error and clears ``lasthttpresponse``."""
+        self.lasthttpresponse = None
+        self.lasterror = message
+        return None
+
+    def _validate_date_range(
+        self, startdate, enddate, starttime=None, endtime=None, max_days=None
+    ):
+        """Validates ISO date/time parameters, ordering, and optional day span."""
+        start_day = None
+        end_day = None
+        start_sec = None
+        end_sec = None
+
+        try:
+            if startdate is not None:
+                start_day = _parse_iso_date(startdate)
+            if enddate is not None:
+                end_day = _parse_iso_date(enddate)
+            if starttime is not None:
+                start_sec = _parse_iso_time(starttime)
+            if endtime is not None:
+                end_sec = _parse_iso_time(endtime)
+        except ValueError as exc:
+            self._set_validation_error(str(exc))
+            return False
+
+        if start_day is not None and end_day is not None:
+            if start_day > end_day:
+                self._set_validation_error(
+                    f'startdate ({startdate}) must not be after enddate ({enddate})'
+                )
+                return False
+            if max_days is not None and (end_day - start_day + 1) > max_days:
+                self._set_validation_error(
+                    f'Date range exceeds maximum of {max_days} days'
+                )
+                return False
+            if (
+                start_day == end_day
+                and start_sec is not None
+                and end_sec is not None
+                and start_sec > end_sec
+            ):
+                self._set_validation_error(
+                    f'starttime ({starttime}) must not be after endtime ({endtime})'
+                )
+                return False
+
+        return True
+
+    def _gethidrowebitems(self, url, headers=None, params=None):
         """Performs an authenticated GET request to a HidroWeb API endpoint.
 
         Automatically refreshes the OAuth bearer token if it has expired before
-        issuing the request. Updates ``lasthttpresponse`` and ``lasterror`` on
-        failure.
+        issuing the request, and retries once if the server responds with
+        HTTP 401 (e.g., token revoked early or minor clock skew). Does not
+        mutate the caller-provided ``headers`` dictionary.
 
         :param url: Target endpoint URL.
         :param headers: Optional HTTP headers dictionary to merge with
@@ -130,27 +454,34 @@ class HidroWebWrapper:
             fails.
         """
         if self._istokenexpired() and self.ServiceOAuth() is None:
-            self.lasterror = (
-                'Token expired and failed to refresh token'
-                f'{" - " + self.lasterror if self.lasterror else ""}'
-            )
+            detail = f' - {self.lasterror}' if self.lasterror else ''
+            self.lasterror = f'Token expired and failed to refresh token{detail}'
             return None
 
-        if headers is None:
-            headers = {}
-        headers[hwc.PARAM_AUTHORIZATION] = (
+        req_headers = dict(headers) if headers is not None else {}
+        req_headers[hwc.PARAM_AUTHORIZATION] = (
             f'{hwc.PARAM_AUTHORIZATION_BEARER}{self.tokenauth}'
         )
 
-        resp = requests.get(
-            url, headers=headers, params=params, timeout=hwc.HTTP_TIMEOUT
-        )
-        self.lasthttpresponse = resp.status_code
-        if resp.status_code != hwc.HTTP_OK:
-            self.lasterror = f'HTTP Error {resp.status_code}: {resp.text}'
+        payload = self._httpget(url, headers=req_headers, params=params)
+        if payload is None and self.lasthttpresponse == hwc.HTTP_UNAUTHORIZED:
+            self.token = None
+            self.tokenauth = None
+            self.tokenexpiry = None
+            if self.ServiceOAuth() is None:
+                detail = f' - {self.lasterror}' if self.lasterror else ''
+                self.lasterror = (
+                    f'Unauthorized (401) and failed to refresh token{detail}'
+                )
+                return None
+            req_headers[hwc.PARAM_AUTHORIZATION] = (
+                f'{hwc.PARAM_AUTHORIZATION_BEARER}{self.tokenauth}'
+            )
+            payload = self._httpget(url, headers=req_headers, params=params)
+
+        if payload is None:
             return None
 
-        payload = resp.json()
         if (
             hwc.JSON_STATUS not in payload
             or hwc.JSON_CODE not in payload
@@ -171,14 +502,14 @@ class HidroWebWrapper:
 
     def _getconventionalseries(
         self,
-        endpoint: str,
-        stationid: int,
-        filtertype: str,
-        startdate: str,
-        enddate: str,
-        starttime: str | None = None,
-        endtime: str | None = None,
-    ) -> list | None:
+        endpoint,
+        stationid,
+        filtertype,
+        startdate,
+        enddate,
+        starttime=None,
+        endtime=None,
+    ):
         """Helper method for conventional station time-series endpoints.
 
         Validates ``filtertype`` and builds standard query parameters shared
@@ -196,7 +527,11 @@ class HidroWebWrapper:
             ``None`` if validation or the request fails.
         """
         if filtertype not in hwc.PARAMVALUE_VALIDFILTERS:
-            self.lasterror = f'Invalid filter type: {filtertype}'
+            return self._set_validation_error(f'Invalid filter type: {filtertype}')
+
+        if not self._validate_date_range(
+            startdate, enddate, starttime, endtime, max_days=_MAX_SERIES_DAYS
+        ):
             return None
 
         url = f'{hwc.URL_BASE}{endpoint}'
@@ -215,12 +550,12 @@ class HidroWebWrapper:
 
     def _gettelemetricseries(
         self,
-        endpoint: str,
-        stationid: int,
-        filtertype: str,
-        timerange: str,
-        searchdate: str | None = None,
-    ) -> list | None:
+        endpoint,
+        stationid,
+        filtertype,
+        timerange,
+        searchdate=None,
+    ):
         """Helper method for telemetric station time-series endpoints.
 
         Validates ``filtertype`` and ``timerange`` against allowed enum values
@@ -231,19 +566,23 @@ class HidroWebWrapper:
         :param filtertype: Date filter mode (must be in
             ``hwc.PARAMVALUE_VALIDFILTERS``).
         :param timerange: Search interval enum value (must be in
-            ``hwc.PARAMVALUE_TIMERANGES``).
+            ``hwc.PARAMVALUE_VALIDTIMERANGES``).
         :param searchdate: Optional reference search date in ``'yyyy-MM-dd'``
             format.
         :return: List of dictionaries containing telemetric records, or
             ``None`` if validation or the request fails.
         """
         if filtertype not in hwc.PARAMVALUE_VALIDFILTERS:
-            self.lasterror = f'Invalid filter type: {filtertype}'
-            return None
+            return self._set_validation_error(f'Invalid filter type: {filtertype}')
 
-        if timerange not in hwc.PARAMVALUE_TIMERANGES:
-            self.lasterror = f'Invalid time range: {timerange}'
-            return None
+        if timerange not in hwc.PARAMVALUE_VALIDTIMERANGES:
+            return self._set_validation_error(f'Invalid time range: {timerange}')
+
+        if searchdate is not None:
+            try:
+                _parse_iso_date(searchdate)
+            except ValueError as exc:
+                return self._set_validation_error(str(exc))
 
         url = f'{hwc.URL_BASE}{endpoint}'
         params = {
@@ -258,12 +597,12 @@ class HidroWebWrapper:
 
     def _getcatalog(
         self,
-        endpoint: str,
-        idparam: str | None = None,
-        idvalue: int | str | None = None,
-        startdate: str | None = None,
-        enddate: str | None = None,
-    ) -> list | None:
+        endpoint,
+        idparam=None,
+        idvalue=None,
+        startdate=None,
+        enddate=None,
+    ):
         """Helper method for catalog/lookup endpoints with optional ID and update dates.
 
         :param endpoint: Relative service path from :class:`HidroWebConsts`.
@@ -274,6 +613,9 @@ class HidroWebWrapper:
         :return: List of dictionaries containing catalog records, or ``None`` on
             failure.
         """
+        if not self._validate_date_range(startdate, enddate):
+            return None
+
         url = f'{hwc.URL_BASE}{endpoint}'
         params = {}
         if idparam is not None and idvalue is not None:
@@ -285,7 +627,7 @@ class HidroWebWrapper:
 
         return self._gethidrowebitems(url=url, params=params)
 
-    def SetCredentials(self, id: str, password: str):
+    def SetCredentials(self, id, password):
         """Sets or updates the ANA HidroWeb authentication credentials.
 
         :param id: ANA HidroWeb user identifier.
@@ -294,9 +636,7 @@ class HidroWebWrapper:
         self.id = id
         self.password = password
 
-    def ServiceOAuthPermissoes(
-        self, accesstoken: str, clientid: str
-    ) -> list | None:
+    def ServiceOAuthPermissoes(self, accesstoken, clientid):
         """Retrieves user permissions using an SSO access token.
 
         Calls ``/EstacoesTelemetricas/OAUthPermissoes/v1``.
@@ -310,11 +650,11 @@ class HidroWebWrapper:
         headers = {
             hwc.PARAM_ACCESSTOKEN: accesstoken,
             hwc.PARAM_CLIENTID: clientid,
-            hwc.PARAM_ACCEPT: hwc.PARAMVALUE_DEFAULTACCEPT,
+            hwc.PARAM_ACCEPT: hwc.PARAMVALUE_ACCEPT_DEFAULT,
         }
         return self._gethidrowebitems(url=url, headers=headers)
 
-    def ServiceOAuth(self) -> tuple | None:
+    def ServiceOAuth(self):
         """Authenticates against the HidroWeb OAuth service to obtain a bearer token.
 
         Calls ``/EstacoesTelemetricas/OAUth/v1``. Reuses the existing token if
@@ -335,16 +675,13 @@ class HidroWebWrapper:
         headers = {
             hwc.PARAM_ID: self.id,
             hwc.PARAM_PASSWORD: self.password,
-            hwc.PARAM_ACCEPT: hwc.PARAMVALUE_DEFAULTACCEPT,
+            hwc.PARAM_ACCEPT: hwc.PARAMVALUE_ACCEPT_DEFAULT,
         }
 
-        resp = requests.get(url=url, headers=headers, timeout=hwc.HTTP_TIMEOUT)
-        self.lasthttpresponse = resp.status_code
-        if resp.status_code != hwc.HTTP_OK:
-            self.lasterror = f'HTTP Error {resp.status_code}: {resp.text}'
+        payload = self._httpget(url=url, headers=headers)
+        if payload is None:
             return None
 
-        payload = resp.json()
         if (
             hwc.JSON_STATUS not in payload
             or hwc.JSON_CODE not in payload
@@ -355,12 +692,10 @@ class HidroWebWrapper:
 
         if (
             payload[hwc.JSON_CODE] != hwc.HTTP_OK
-            and payload[hwc.JSON_STATUS] != hwc.JSON_STATUS_OK
+            or payload[hwc.JSON_STATUS] != hwc.JSON_STATUS_OK
         ):
-            self.lasterror = (
-                'Cannot authenticate: '
-                f'{payload[hwc.JSON_MESSAGE] if hwc.JSON_MESSAGE in payload else "Unknown error"}'
-            )
+            msg = payload.get(hwc.JSON_MESSAGE, 'Unknown error')
+            self.lasterror = f'Cannot authenticate: {msg}'
             return None
 
         items = payload[hwc.JSON_ITEMS]
@@ -382,13 +717,13 @@ class HidroWebWrapper:
 
     def ServiceHidrosatSerieDados(
         self,
-        stationid: str,
-        filtertype: str,
-        startdate: str,
-        enddate: str,
-        starttime: str | None = None,
-        endtime: str | None = None,
-    ) -> list | None:
+        stationid,
+        filtertype,
+        startdate,
+        enddate,
+        starttime=None,
+        endtime=None,
+    ):
         """Retrieves time-series data for a virtual satellite station (HidroSat).
 
         Calls ``/EstacoesTelemetricas/HidrosatSerieDados/v1`` (limited to
@@ -406,7 +741,11 @@ class HidroWebWrapper:
             ``None`` if validation or the request fails.
         """
         if filtertype not in hwc.PARAMVALUE_VALIDFILTERS:
-            self.lasterror = f'Invalid filter type: {filtertype}'
+            return self._set_validation_error(f'Invalid filter type: {filtertype}')
+
+        if not self._validate_date_range(
+            startdate, enddate, starttime, endtime, max_days=_MAX_SERIES_DAYS
+        ):
             return None
 
         url = f'{hwc.URL_BASE}{hwc.SERVICE_HIDROSATSERIEDADOS}'
@@ -425,10 +764,10 @@ class HidroWebWrapper:
 
     def ServiceHidrosatInventarioEstacoes(
         self,
-        stationid: str | None = None,
-        startdate: str | None = None,
-        enddate: str | None = None,
-    ) -> list | None:
+        stationid=None,
+        startdate=None,
+        enddate=None,
+    ):
         """Retrieves the inventory of virtual satellite stations (HidroSat).
 
         Calls ``/EstacoesTelemetricas/HidrosatInventarioEstacoes/v1``.
@@ -449,11 +788,11 @@ class HidroWebWrapper:
 
     def ServiceHidroinfoanaSerieTelemetricaDetalhada(
         self,
-        stationid: int,
-        filtertype: str,
-        timerange: str,
-        searchdate: str | None = None,
-    ) -> list | None:
+        stationid,
+        filtertype,
+        timerange,
+        searchdate=None,
+    ):
         """Retrieves detailed telemetric station time series (adopted and raw data).
 
         Calls ``/EstacoesTelemetricas/HidroinfoanaSerieTelemetricaDetalhada/v1``
@@ -479,11 +818,11 @@ class HidroWebWrapper:
 
     def ServiceHidroinfoanaSerieTelemetricaAdotada(
         self,
-        stationid: int,
-        filtertype: str,
-        timerange: str,
-        searchdate: str | None = None,
-    ) -> list | None:
+        stationid,
+        filtertype,
+        timerange,
+        searchdate=None,
+    ):
         """Retrieves adopted telemetric station time series (rainfall, level, flow).
 
         Calls ``/EstacoesTelemetricas/HidroinfoanaSerieTelemetricaAdotada/v1``
@@ -509,10 +848,10 @@ class HidroWebWrapper:
 
     def ServiceHidroUF(
         self,
-        ufid: int | None = None,
-        startdate: str | None = None,
-        enddate: str | None = None,
-    ) -> list | None:
+        ufid=None,
+        startdate=None,
+        enddate=None,
+    ):
         """Lists Brazilian states (Unidades Federativas) registered in the HIDRO database.
 
         Calls ``/EstacoesTelemetricas/HidroUF/v1``.
@@ -533,10 +872,10 @@ class HidroWebWrapper:
 
     def ServiceHidroSubBacia(
         self,
-        subbasinid: int | None = None,
-        startdate: str | None = None,
-        enddate: str | None = None,
-    ) -> list | None:
+        subbasinid=None,
+        startdate=None,
+        enddate=None,
+    ):
         """Lists hydrographic sub-basins registered in the HIDRO database.
 
         Calls ``/EstacoesTelemetricas/HidroSubBacia/v1``.
@@ -557,13 +896,13 @@ class HidroWebWrapper:
 
     def ServiceHidroSerieVazao(
         self,
-        stationid: int,
-        filtertype: str,
-        startdate: str,
-        enddate: str,
-        starttime: str | None = None,
-        endtime: str | None = None,
-    ) -> list | None:
+        stationid,
+        filtertype,
+        startdate,
+        enddate,
+        starttime=None,
+        endtime=None,
+    ):
         """Retrieves flow rate (vazão) time-series data for conventional stations.
 
         Calls ``/EstacoesTelemetricas/HidroSerieVazao/v1`` (limited to
@@ -591,13 +930,13 @@ class HidroWebWrapper:
 
     def ServiceHidroSerieSedimentos(
         self,
-        stationid: int,
-        filtertype: str,
-        startdate: str,
-        enddate: str,
-        starttime: str | None = None,
-        endtime: str | None = None,
-    ) -> list | None:
+        stationid,
+        filtertype,
+        startdate,
+        enddate,
+        starttime=None,
+        endtime=None,
+    ):
         """Retrieves sediment time-series data for conventional stations.
 
         Calls ``/EstacoesTelemetricas/HidroSerieSedimentos/v1`` (limited to
@@ -625,13 +964,13 @@ class HidroWebWrapper:
 
     def ServiceHidroSerieResumoDescarga(
         self,
-        stationid: int,
-        filtertype: str,
-        startdate: str,
-        enddate: str,
-        starttime: str | None = None,
-        endtime: str | None = None,
-    ) -> list | None:
+        stationid,
+        filtertype,
+        startdate,
+        enddate,
+        starttime=None,
+        endtime=None,
+    ):
         """Retrieves liquid discharge summary measurements for monitoring stations.
 
         Calls ``/EstacoesTelemetricas/HidroSerieResumoDescarga/v1`` (limited to
@@ -659,13 +998,13 @@ class HidroWebWrapper:
 
     def ServiceHidroSerieQA(
         self,
-        stationid: int,
-        filtertype: str,
-        startdate: str,
-        enddate: str,
-        starttime: str | None = None,
-        endtime: str | None = None,
-    ) -> list | None:
+        stationid,
+        filtertype,
+        startdate,
+        enddate,
+        starttime=None,
+        endtime=None,
+    ):
         """Retrieves water quality (qualidade de água) time-series data.
 
         Calls ``/EstacoesTelemetricas/HidroSerieQA/v1`` (limited to 366 days
@@ -693,13 +1032,13 @@ class HidroWebWrapper:
 
     def ServiceHidroSeriePerfilTransversal(
         self,
-        stationid: int,
-        filtertype: str,
-        startdate: str,
-        enddate: str,
-        starttime: str | None = None,
-        endtime: str | None = None,
-    ) -> list | None:
+        stationid,
+        filtertype,
+        startdate,
+        enddate,
+        starttime=None,
+        endtime=None,
+    ):
         """Retrieves cross-sectional profile measurements for monitoring stations.
 
         Calls ``/EstacoesTelemetricas/HidroSeriePerfilTransversal/v1``
@@ -727,13 +1066,13 @@ class HidroWebWrapper:
 
     def ServiceHidroSerieGranulometria(
         self,
-        stationid: int,
-        filtertype: str,
-        startdate: str,
-        enddate: str,
-        starttime: str | None = None,
-        endtime: str | None = None,
-    ) -> list | None:
+        stationid,
+        filtertype,
+        startdate,
+        enddate,
+        starttime=None,
+        endtime=None,
+    ):
         """Retrieves granulometry time-series data for monitoring stations.
 
         Calls ``/EstacoesTelemetricas/HidroSerieGranulometria/v1`` (limited to
@@ -761,12 +1100,12 @@ class HidroWebWrapper:
 
     def ServiceHidroSerieCurvaDescarga(
         self,
-        stationid: int,
-        startdate: str,
-        enddate: str,
-        starttime: str | None = None,
-        endtime: str | None = None,
-    ) -> list | None:
+        stationid,
+        startdate,
+        enddate,
+        starttime=None,
+        endtime=None,
+    ):
         """Retrieves rating curve (curva de descarga) series for monitoring stations.
 
         Calls ``/EstacoesTelemetricas/HidroSerieCurvaDescarga/v1`` (limited to
@@ -781,6 +1120,11 @@ class HidroWebWrapper:
         :return: List of dictionaries containing rating curve records, or
             ``None`` if the request fails.
         """
+        if not self._validate_date_range(
+            startdate, enddate, starttime, endtime, max_days=_MAX_SERIES_DAYS
+        ):
+            return None
+
         url = f'{hwc.URL_BASE}{hwc.SERVICE_HIDROSERIECURVADESCARGA}'
         params = {
             hwc.PARAM_STATIONID: stationid,
@@ -796,13 +1140,13 @@ class HidroWebWrapper:
 
     def ServiceHidroSerieCotas(
         self,
-        stationid: int,
-        filtertype: str,
-        startdate: str,
-        enddate: str,
-        starttime: str | None = None,
-        endtime: str | None = None,
-    ) -> list | None:
+        stationid,
+        filtertype,
+        startdate,
+        enddate,
+        starttime=None,
+        endtime=None,
+    ):
         """Retrieves water level (cotas) time-series data for conventional stations.
 
         Calls ``/EstacoesTelemetricas/HidroSerieCotas/v1`` (limited to
@@ -830,13 +1174,13 @@ class HidroWebWrapper:
 
     def ServiceHidroSerieChuva(
         self,
-        stationid: int,
-        filtertype: str,
-        startdate: str,
-        enddate: str,
-        starttime: str | None = None,
-        endtime: str | None = None,
-    ) -> list | None:
+        stationid,
+        filtertype,
+        startdate,
+        enddate,
+        starttime=None,
+        endtime=None,
+    ):
         """Retrieves rainfall (chuva) time-series data for conventional stations.
 
         Calls ``/EstacoesTelemetricas/HidroSerieChuva/v1`` (limited to
@@ -864,10 +1208,10 @@ class HidroWebWrapper:
 
     def ServiceHidroRio(
         self,
-        riverid: int | None = None,
-        startdate: str | None = None,
-        enddate: str | None = None,
-    ) -> list | None:
+        riverid=None,
+        startdate=None,
+        enddate=None,
+    ):
         """Lists water bodies / rivers registered in the HIDRO database.
 
         Calls ``/EstacoesTelemetricas/HidroRio/v1``.
@@ -888,10 +1232,10 @@ class HidroWebWrapper:
 
     def ServiceHidroMunicipio(
         self,
-        cityid: int | None = None,
-        startdate: str | None = None,
-        enddate: str | None = None,
-    ) -> list | None:
+        cityid=None,
+        startdate=None,
+        enddate=None,
+    ):
         """Lists municipalities registered in the HIDRO database.
 
         Note that the HIDRO database uses its own municipality code rather than
@@ -913,12 +1257,12 @@ class HidroWebWrapper:
 
     def ServiceHidroInventarioEstacoes(
         self,
-        stationid: int | None = None,
-        startdate: str | None = None,
-        enddate: str | None = None,
-        state: str | None = None,
-        basinid: int | None = None,
-    ) -> list | None:
+        stationid=None,
+        startdate=None,
+        enddate=None,
+        state=None,
+        basinid=None,
+    ):
         """Lists monitoring stations from the HIDRO inventory.
 
         Calls ``/EstacoesTelemetricas/HidroInventarioEstacoes/v1``. Requires at
@@ -933,13 +1277,16 @@ class HidroWebWrapper:
             ``None`` if required filters are missing or the request fails.
         """
         if stationid is None and state is None and basinid is None:
-            self.lasterror = (
+            return self._set_validation_error(
                 'At least one of stationid, state or basinid must be provided'
             )
-            return None
 
         if state is not None and state not in hwc.PARAMVALUE_VALIDSTATES:
-            self.lasterror = f'Invalid state abbreviation: {state}'
+            return self._set_validation_error(
+                f'Invalid state abbreviation: {state}'
+            )
+
+        if not self._validate_date_range(startdate, enddate):
             return None
 
         url = f'{hwc.URL_BASE}{hwc.SERVICE_HIDROINVENTARIOESTACOES}'
@@ -959,10 +1306,10 @@ class HidroWebWrapper:
 
     def ServiceHidroEntidade(
         self,
-        entityid: int | None = None,
-        startdate: str | None = None,
-        enddate: str | None = None,
-    ) -> list | None:
+        entityid=None,
+        startdate=None,
+        enddate=None,
+    ):
         """Lists responsible and operating entities registered in the HIDRO database.
 
         Calls ``/EstacoesTelemetricas/HidroEntidade/v1``.
@@ -983,10 +1330,10 @@ class HidroWebWrapper:
 
     def ServiceHidroBacia(
         self,
-        basinid: int | None = None,
-        startdate: str | None = None,
-        enddate: str | None = None,
-    ) -> list | None:
+        basinid=None,
+        startdate=None,
+        enddate=None,
+    ):
         """Lists hydrographic basins registered in the HIDRO database.
 
         Calls ``/EstacoesTelemetricas/HidroBacia/v1``.
@@ -1007,6 +1354,8 @@ class HidroWebWrapper:
 
 
 if __name__ == '__main__':
+    import os
+
     id = os.environ['HIDROWEBID']
     passwd = os.environ['HIDROWEBPASSWD']
     hidroweb = HidroWebWrapper(id, passwd, True)

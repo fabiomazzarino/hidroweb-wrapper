@@ -8,6 +8,7 @@ A lightweight, synchronous Python wrapper for the **ANA HidroWeb REST API** (``h
    :caption: Contents
 
    api/index
+   micropython
    todo
    license
 
@@ -53,6 +54,15 @@ From Source (Development)
    git clone https://github.com/fabiomazzarino/hidroweb-wrapper.git
    cd hidroweb-wrapper
    pip install -e .
+
+MicroPython (ESP-32)
+~~~~~~~~~~~~~~~~~~~~
+
+Copy the ``hidroweb_wrapper/`` directory (or pre-compiled ``.mpy`` files via
+``mpy-cross``) to the device filesystem, sync the RTC via NTP
+(``ntptime.settime()``), and prefer shorter query windows on boards without
+PSRAM. See :doc:`micropython` for the full deployment guide and
+``examples/esp32_example.py``.
 
 API Credentials
 ~~~~~~~~~~~~~~~
@@ -124,6 +134,6 @@ Using ``HidroWebConsts``
 
    from hidroweb_wrapper import HidroWebConsts as hwc
 
-   print(hwc.PARAMVALUE_VALIDFILTERS)  # ['DATA_LEITURA', 'DATA_ULTIMA_ATUALIZACAO']
-   print(hwc.PARAMVALUE_TIMERANGES)    # ['MINUTO_5', ..., 'HORA_24', ..., 'DIAS_30']
-   print(hwc.PARAMVALUE_VALIDSTATES)     # ['AC', 'AL', ..., 'TO']
+   print(hwc.PARAMVALUE_VALIDFILTERS)      # ['DATA_LEITURA', 'DATA_ULTIMA_ATUALIZACAO']
+   print(hwc.PARAMVALUE_VALIDTIMERANGES)   # ['MINUTO_5', ..., 'HORA_24', ..., 'DIAS_30']
+   print(hwc.PARAMVALUE_VALIDSTATES)       # ['AC', 'AL', ..., 'TO']
