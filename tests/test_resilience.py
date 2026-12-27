@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Unit tests for bug fixes and resilience features in HidroWebWrapper."""
 
-from unittest.mock import patch
 import pytest
 
 from hidroweb_wrapper import HidroWebConsts as hwc
-from tests.conftest import make_mock_response
+from tests.conftest import make_mock_response, patch_requests_get
 
 
 def _ok_data_response(items=None):
@@ -22,7 +21,7 @@ def _ok_data_response(items=None):
 
 def test_validation_error_clears_stale_lasthttpresponse(authenticated_client):
     """Client-side validation errors must reset lasthttpresponse to None."""
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.return_value = _ok_data_response()
         assert authenticated_client.ServiceHidroUF(ufid=35) == [{"ok": True}]
         assert authenticated_client.lasthttpresponse == 200
@@ -63,8 +62,7 @@ def test_service_oauth_rejects_partial_error_payload(
         hwc.JSON_MESSAGE: "Credenciais inválidas",
         hwc.JSON_ITEMS: {},
     }
-    with patch(
-        "hidroweb_wrapper.HidroWebWrapper.requests.get",
+    with patch_requests_get(
         return_value=make_mock_response(200, bad_payload),
     ):
         assert authenticated_client.ServiceOAuth() is None
@@ -75,7 +73,7 @@ def test_http_401_refreshes_token_and_retries_once(
     authenticated_client, valid_oauth_payload
 ):
     """On HTTP 401, wrapper clears token, refreshes via OAuth, and retries once."""
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.side_effect = [
             make_mock_response(401, text="Token revoked"),
             make_mock_response(200, valid_oauth_payload),
@@ -94,7 +92,7 @@ def test_http_401_does_not_loop_if_retry_also_returns_401(
     authenticated_client, valid_oauth_payload
 ):
     """Wrapper must stop after a single retry if the refreshed token also gets 401."""
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.side_effect = [
             make_mock_response(401, text="Old token rejected"),
             make_mock_response(200, valid_oauth_payload),
@@ -109,7 +107,7 @@ def test_http_401_does_not_loop_if_retry_also_returns_401(
 
 def test_http_401_reports_oauth_refresh_failure(authenticated_client):
     """If token refresh fails after HTTP 401, lasterror explains both."""
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.side_effect = [
             make_mock_response(401, text="Unauthorized"),
             make_mock_response(503, text="OAuth unavailable"),
@@ -124,8 +122,7 @@ def test_http_401_reports_oauth_refresh_failure(authenticated_client):
 def test_gethidrowebitems_does_not_mutate_caller_headers(authenticated_client):
     """Passing a headers dict to _gethidrowebitems must not mutate it."""
     caller_headers = {"X-Custom": "123"}
-    with patch(
-        "hidroweb_wrapper.HidroWebWrapper.requests.get",
+    with patch_requests_get(
         return_value=_ok_data_response(),
     ) as mock_get:
         authenticated_client._gethidrowebitems(
@@ -156,7 +153,7 @@ def test_series_date_and_time_validation(
     authenticated_client, startdate, enddate, starttime, endtime, expected_msg
 ):
     """Conventional/HidroSat/CurvaDescarga reject invalid dates, times, and spans > 366 days."""
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         res = authenticated_client.ServiceHidroSerieChuva(
             12345, "DATA_LEITURA", startdate, enddate, starttime, endtime
         )
@@ -168,8 +165,7 @@ def test_series_date_and_time_validation(
 
 def test_leap_year_and_366_day_inclusive_boundary_allowed(authenticated_client):
     """2024-01-01..2024-12-31 (366 days inclusive in leap year) and Feb 29 2024 are accepted."""
-    with patch(
-        "hidroweb_wrapper.HidroWebWrapper.requests.get",
+    with patch_requests_get(
         return_value=_ok_data_response(),
     ) as mock_get:
         assert authenticated_client.ServiceHidroSerieCurvaDescarga(
@@ -183,7 +179,7 @@ def test_leap_year_and_366_day_inclusive_boundary_allowed(authenticated_client):
 
 def test_telemetric_and_catalog_date_validation(authenticated_client):
     """Telemetric searchdate and catalog update dates are validated before HTTP calls."""
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         assert authenticated_client.ServiceHidroinfoanaSerieTelemetricaAdotada(
             12345, "DATA_LEITURA", "HORA_1", searchdate="2025-02-30"
         ) is None

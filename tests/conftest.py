@@ -3,10 +3,23 @@
 """Shared pytest fixtures for testing HidroWebWrapper."""
 
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock
+import importlib
+from unittest.mock import MagicMock, patch
 import pytest
 
 from hidroweb_wrapper import HidroWebWrapper, HidroWebConsts as hwc
+
+_hw_mod = importlib.import_module("hidroweb_wrapper.HidroWebWrapper")
+
+
+def patch_requests_get(**kwargs):
+    """Patches ``requests.get`` on the HidroWebWrapper module (Python 3.10+ safe).
+
+    Avoids ``patch('hidroweb_wrapper.HidroWebWrapper.requests.get')``, which fails
+    on Python 3.10 because ``hidroweb_wrapper.__init__`` re-exports the class
+    ``HidroWebWrapper`` under the same name as its submodule.
+    """
+    return patch.object(_hw_mod.requests, "get", **kwargs)
 
 
 def make_ana_expiry(offset_seconds: int = 3600) -> str:

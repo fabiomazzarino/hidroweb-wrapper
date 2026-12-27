@@ -4,10 +4,8 @@
 
 import json
 from pathlib import Path
-from unittest.mock import patch
-
 from hidroweb_wrapper import HidroWebWrapper, HidroWebConsts as hwc
-from tests.conftest import make_ana_expiry, make_mock_response
+from tests.conftest import make_ana_expiry, make_mock_response, patch_requests_get
 
 
 def test_service_oauth_success_and_reuse(monkeypatch, tmp_path, valid_oauth_payload):
@@ -15,7 +13,7 @@ def test_service_oauth_success_and_reuse(monkeypatch, tmp_path, valid_oauth_payl
     monkeypatch.chdir(tmp_path)
     client = HidroWebWrapper(id="user1", password="secret", authcache=False)
 
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.return_value = make_mock_response(200, valid_oauth_payload)
 
         first = client.ServiceOAuth()
@@ -51,7 +49,7 @@ def test_token_expiration_margin_triggers_refresh(monkeypatch, tmp_path, valid_o
         hwc.JSON_ITEMS: [{"CodUF": 35, "Sigla": "SP"}],
     }
 
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.side_effect = [
             make_mock_response(200, valid_oauth_payload),
             make_mock_response(200, data_payload),
@@ -70,7 +68,7 @@ def test_oauth_disk_cache_persistence(monkeypatch, tmp_path, valid_oauth_payload
     assert not cache_file.exists()
 
     client1 = HidroWebWrapper(id="user1", password="secret", authcache=True)
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.return_value = make_mock_response(200, valid_oauth_payload)
         client1.ServiceOAuth()
 
@@ -86,13 +84,13 @@ def test_oauth_disk_cache_persistence(monkeypatch, tmp_path, valid_oauth_payload
 
 def test_http_error_and_invalid_json_handling(authenticated_client):
     """Ensures HTTP failures and malformed JSON responses return None and populate lasterror."""
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.return_value = make_mock_response(500, text="Internal Server Error")
         assert authenticated_client.ServiceHidroUF() is None
         assert authenticated_client.lasthttpresponse == 500
         assert "HTTP Error 500" in authenticated_client.lasterror
 
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.return_value = make_mock_response(200, {"unexpected": "schema"})
         assert authenticated_client.ServiceHidroUF() is None
         assert authenticated_client.lasthttpresponse == 200
@@ -106,7 +104,7 @@ def test_dict_items_normalized_to_list(authenticated_client):
         hwc.JSON_CODE: hwc.HTTP_OK,
         hwc.JSON_ITEMS: {"permissao": "LEITURA"},
     }
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.return_value = make_mock_response(200, payload)
         res = authenticated_client.ServiceOAuthPermissoes("sso-token", "client-123")
         assert res == [{"permissao": "LEITURA"}]

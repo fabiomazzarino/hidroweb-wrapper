@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Parametrized unit tests verifying URLs, query parameters, and headers for all API services."""
 
-from unittest.mock import patch
 import pytest
 
 from hidroweb_wrapper import HidroWebConsts as hwc
-from tests.conftest import make_mock_response
+from tests.conftest import make_mock_response, patch_requests_get
 
 
 def _success_response():
@@ -42,7 +41,7 @@ def _get_called_url(mock_get) -> str:
 def test_conventional_series_endpoints_and_params(authenticated_client, method_name, endpoint):
     """Verifies endpoint URLs and Portuguese query parameters for all 8 conventional series."""
     method = getattr(authenticated_client, method_name)
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.return_value = _success_response()
 
         res = method(
@@ -70,7 +69,7 @@ def test_conventional_series_endpoints_and_params(authenticated_client, method_n
 
 def test_curva_descarga_omits_filtertype(authenticated_client):
     """Verifies ServiceHidroSerieCurvaDescarga sends no Tipo Filtro Data parameter."""
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.return_value = _success_response()
 
         res = authenticated_client.ServiceHidroSerieCurvaDescarga(
@@ -100,7 +99,7 @@ def test_curva_descarga_omits_filtertype(authenticated_client):
 def test_telemetric_series_endpoints_and_params(authenticated_client, method_name, endpoint):
     """Verifies endpoint URLs and query parameters for detailed and adopted telemetric series."""
     method = getattr(authenticated_client, method_name)
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.return_value = _success_response()
 
         res = method(
@@ -123,7 +122,7 @@ def test_telemetric_series_endpoints_and_params(authenticated_client, method_nam
 
 def test_hidrosat_endpoints_and_params(authenticated_client):
     """Verifies both HidroSat endpoints and string stationid handling."""
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.return_value = _success_response()
         authenticated_client.ServiceHidrosatSerieDados(
             stationid="VS_001",
@@ -135,7 +134,7 @@ def test_hidrosat_endpoints_and_params(authenticated_client):
         assert _get_called_url(mock_get) == f"{hwc.URL_BASE}{hwc.SERVICE_HIDROSATSERIEDADOS}"
         assert kwargs["params"]["Código da Estação"] == "VS_001"
 
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.return_value = _success_response()
         authenticated_client.ServiceHidrosatInventarioEstacoes(stationid="VS_001")
         _, kwargs = mock_get.call_args
@@ -159,7 +158,7 @@ def test_catalog_endpoints_and_params(
 ):
     """Verifies URLs and optional filter parameters for all catalog endpoints."""
     method = getattr(authenticated_client, method_name)
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.return_value = _success_response()
 
         res = method(**call_kwargs, startdate="2025-01-01", enddate="2025-12-31")
@@ -176,7 +175,7 @@ def test_catalog_endpoints_and_params(
 
 def test_inventario_estacoes_params(authenticated_client):
     """Verifies ServiceHidroInventarioEstacoes sends combined filters properly."""
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.return_value = _success_response()
 
         res = authenticated_client.ServiceHidroInventarioEstacoes(
@@ -201,7 +200,7 @@ def test_inventario_estacoes_params(authenticated_client):
 
 def test_oauth_permissoes_headers(authenticated_client):
     """Verifies ServiceOAuthPermissoes passes accesstoken and clientid in HTTP headers."""
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get") as mock_get:
+    with patch_requests_get() as mock_get:
         mock_get.return_value = _success_response()
 
         res = authenticated_client.ServiceOAuthPermissoes(

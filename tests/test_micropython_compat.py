@@ -18,7 +18,7 @@ from hidroweb_wrapper.HidroWebWrapper import (
     _parse_ana_timestamp,
     _urlquote,
 )
-from tests.conftest import make_ana_expiry, make_mock_response
+from tests.conftest import make_ana_expiry, make_mock_response, patch_requests_get
 
 
 class _FakeMicroPythonJson:
@@ -101,7 +101,7 @@ def test_micropython_get_encodes_params_closes_socket_and_collects_gc(
         },
     )
 
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get", return_value=mock_resp) as mock_get:
+    with patch_requests_get(return_value=mock_resp) as mock_get:
         res = client.ServiceHidroUF(ufid=35)
 
     assert res == [{"CodUF": 35}]
@@ -138,7 +138,7 @@ def test_micropython_timeout_typeerror_fallback(monkeypatch, tmp_path):
             raise TypeError("unexpected keyword argument 'timeout'")
         return mock_resp
 
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get", side_effect=legacy_get) as mock_get:
+    with patch_requests_get(side_effect=legacy_get) as mock_get:
         res = client.ServiceHidroUF()
 
     assert res == [{"ok": True}]
@@ -156,7 +156,7 @@ def test_micropython_oauth_cache_and_corrupted_file(
 
     mock_resp = make_mock_response(200, valid_oauth_payload)
     client = HidroWebWrapper(id="u", password="p", authcache=True)
-    with patch("hidroweb_wrapper.HidroWebWrapper.requests.get", return_value=mock_resp):
+    with patch_requests_get(return_value=mock_resp):
         result = client.ServiceOAuth()
 
     assert result is not None
@@ -181,8 +181,7 @@ def test_httpget_handles_oserror_and_invalid_json_and_closes_resp(monkeypatch, t
     client.tokenauth = "ta"
     client.tokenexpiry = make_ana_expiry(offset_seconds=3600)
 
-    with patch(
-        "hidroweb_wrapper.HidroWebWrapper.requests.get",
+    with patch_requests_get(
         side_effect=OSError("WiFi disconnected"),
     ):
         assert client.ServiceHidroUF() is None
@@ -191,8 +190,7 @@ def test_httpget_handles_oserror_and_invalid_json_and_closes_resp(monkeypatch, t
 
     bad_json_resp = make_mock_response(200)
     bad_json_resp.json.side_effect = ValueError("syntax error in JSON")
-    with patch(
-        "hidroweb_wrapper.HidroWebWrapper.requests.get",
+    with patch_requests_get(
         return_value=bad_json_resp,
     ):
         assert client.ServiceHidroUF() is None
